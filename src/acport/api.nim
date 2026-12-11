@@ -15,7 +15,7 @@ type
   AgentOptions* = object
     promptCapabilities*: PromptCapabilities
     mcpCapabilities*: McpCapabilities
-    additionalDirectories*, systemPrompt*, systemPromptOverride*: bool
+    additionalDirectories*, systemPrompt*, systemPromptOverride*, concurrentPrompts*: bool
   ReadTextFileHandler* = proc(context: RequestContext, request: ReadTextFileRequest,
     userData: pointer): ReadTextFileResponse {.nimcall, gcsafe.}
   WriteTextFileHandler* = proc(context: RequestContext, request: WriteTextFileRequest,
@@ -736,6 +736,19 @@ proc startPrompt*(session: AcpSession, prompt: seq[ContentBlock], meta: JsonNode
     connection.endPrompt(session.id)
     raise
 
+proc startSteerPrompt*(session: AcpSession, prompt: seq[ContentBlock], meta: JsonNode = nil): PromptHandle =
+  ## Send a concurrent session/prompt into an active turn for peers that steer via prompt handoff.
+  let connection = session.requireConnection()
+  defer: connection.release()
+  validateContent(prompt, connection.settings().field("agentCapabilities").field("promptCapabilities"))
+  connection.beginPrompt(session.id, allowConcurrent = true, requireActive = true)
+  try:
+    result = PromptHandle(pending: connection.startRequest("session/prompt",
+        PromptRequest(sessionId: session.id, prompt: prompt, meta: meta).toJsonNode()))
+  except CatchableError:
+    connection.endPrompt(session.id)
+    raise
+
 proc isReady*(handle: PromptHandle): bool =
   ## Poll completion or terminal failure without consuming the handle or waiting.
   if handle.pending == nil: raise newException(ValueError, "Prompt handle was already consumed")
@@ -892,7 +905,7 @@ proc agentRequest(context: RequestContext, methodName: string,
     let request = parsePrompt(params)
     validateContent(request.prompt, (%agent.options.promptCapabilities))
     if context.isCancelled(): return PromptResponse(stopReason: cancelled).toJsonNode()
-    context.connection.beginPrompt(request.sessionId)
+    context.connection.beginPrompt(request.sessionId, allowConcurrent = agent.options.concurrentPrompts)
     try:
       if context.isCancelled(): return PromptResponse(stopReason: cancelled).toJsonNode()
       var response = agent.handlers.onPrompt(context, request, agent.handlers.userData)

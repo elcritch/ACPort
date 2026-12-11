@@ -1,10 +1,17 @@
 import
-  std/[atomics, os, strutils, unittest],
+  std/[atomics, locks, os, strutils, unittest],
   acport
 
 type Capture = object
   count: Atomic[int]
   ordered: Atomic[bool]
+
+var
+  steerLock: Lock
+  steerOwner: int
+  steerRelease: bool
+
+initLock(steerLock)
 
 proc create(context: RequestContext, request: SessionRequest, data: pointer): SessionResponse {.gcsafe.} =
   ## Supply a deterministic session for bounded delivery tests.
@@ -33,8 +40,42 @@ proc client(capture: ptr Capture, frameLimit = 128 * 1024): AcpClient =
   result.connect(getAppFilename(), @["--delivery-agent"])
   discard result.initialize(5000)
 
+proc steerGenerate(context: RequestContext, request: PromptRequest, data: pointer): PromptResponse {.gcsafe.} =
+  ## Model lease-handoff steering: a concurrent prompt immediately finishes the prior owner and takes over.
+  {.cast(gcsafe).}:
+    let text = request.prompt[0].text
+    if text == "reject":
+      raise rpcError(InvalidParams, "Rejected steer prompt")
+    var myId: int
+    withLock steerLock:
+      inc steerOwner
+      myId = steerOwner
+      if text == "finish": steerRelease = true
+    context.sendUpdate(SessionUpdate(sessionId: request.sessionId, kind: agentMessageChunk,
+      content: textBlock("accepted:" & text)))
+    while not context.isCancelled():
+      withLock steerLock:
+        if steerOwner != myId:
+          return PromptResponse(stopReason: endTurn)
+        if steerRelease:
+          steerRelease = false
+          return PromptResponse(stopReason: endTurn)
+      sleep(5)
+    PromptResponse(stopReason: cancelled)
+
+proc steerClient(): AcpClient =
+  ## Connect to a fixture agent configured for concurrent steering prompts.
+  result = newAcpClient("steer-test", "1")
+  result.connect(getAppFilename(), @["--steer-agent"])
+  discard result.initialize(5000)
+
 if "--delivery-agent" in commandLineParams():
   let agent = newAcpAgent("delivery-fixture", "1", AgentHandlers(onNewSession: create, onPrompt: generate))
+  agent.runStdioAgent()
+  agent.close()
+elif "--steer-agent" in commandLineParams():
+  let agent = newAcpAgent("steer-fixture", "1", AgentHandlers(onNewSession: create, onPrompt: steerGenerate),
+    options = AgentOptions(concurrentPrompts: true))
   agent.runStdioAgent()
   agent.close()
 else:
@@ -65,3 +106,29 @@ else:
       check prompt.isReady()
       expect AcpTransportError:
         discard prompt.waitForPrompt(5000)
+    test "concurrent steering prompts hand off ownership while preserving active state and idle rejection":
+      let peer = steerClient()
+      defer: peer.close()
+      let session = peer.newSession(getCurrentDir(), timeoutMs = 5000)
+      expect AcpRpcError:
+        discard session.startSteerPrompt(@[textBlock("idle")])
+      var first = session.startPrompt(@[textBlock("hold")])
+      sleep(30)
+      check session.isPromptActive()
+      # Ordinary startPrompt still refuses duplicate active turns.
+      expect AcpRpcError:
+        discard session.startPrompt(@[textBlock("dup")])
+      # Rejected steer leaves the active prompt intact.
+      var rejected = session.startSteerPrompt(@[textBlock("reject")])
+      expect AcpRpcError:
+        discard rejected.waitForPrompt(5000)
+      check session.isPromptActive()
+      check not first.isReady()
+      # Valid steer hands off ownership from first to second, then chained steer finishes cleanly.
+      var second = session.startSteerPrompt(@[textBlock("steer-1")])
+      check first.waitForPrompt(5000).stopReason == endTurn
+      check session.isPromptActive()
+      var third = session.startSteerPrompt(@[textBlock("finish")])
+      check second.waitForPrompt(5000).stopReason == endTurn
+      check third.waitForPrompt(5000).stopReason == endTurn
+      check not session.isPromptActive()

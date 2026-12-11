@@ -61,7 +61,7 @@ type
     snapshot: SharedText
     known, closed, closing: bool
     modeRevision: uint64
-    busy: bool
+    activePrompts: int
     requestId: int
     next: Session
 
@@ -390,7 +390,8 @@ proc applyResponseLocked(connection: Connection, methodName: string, params,
     session.closed = true
     connection.clearElicitationsLocked(id)
     session.closing = false
-    session.busy = false
+    session.activePrompts = 0
+    session.requestId = 0
   session.saveSnapshotLocked(snapshot)
 
 proc sessionSnapshot*(connection: Connection, id: string): JsonNode =
@@ -735,37 +736,42 @@ proc registerSession*(connection: Connection, sessionId: string, allowExisting =
       raise newException(AcpProtocolError, "Duplicate session identifier: " & sessionId)
     session.known = true
 
-proc beginPrompt*(connection: Connection, sessionId: string) =
-  ## Claim the sole active prompt slot for a known session.
+proc beginPrompt*(connection: Connection, sessionId: string,
+    allowConcurrent = false, requireActive = false) =
+  ## Claim an active prompt slot for a known session, optionally allowing concurrent steering prompts.
   withLock connection.lock:
     var session = connection.sessions
     while session != nil:
       if localText(session.id) == sessionId:
         if not session.known or session.closed or session.closing:
           raise rpcError(SessionNotFound, "Session is not active: " & sessionId)
-        if session.busy: raise rpcError(InvalidRequest, "Session already has an active prompt")
-        session.busy = true
+        if requireActive:
+          if session.activePrompts == 0:
+            raise rpcError(InvalidRequest, "Session has no active prompt")
+        elif not allowConcurrent and session.activePrompts > 0:
+          raise rpcError(InvalidRequest, "Session already has an active prompt")
+        inc session.activePrompts
         return
       session = session.next
     raise rpcError(SessionNotFound, "Unknown session: " & sessionId)
 
 proc endPrompt*(connection: Connection, sessionId: string) =
-  ## Release a session's active prompt slot.
+  ## Release one active prompt slot for a session.
   withLock connection.lock:
     var session = connection.sessions
     while session != nil:
       if localText(session.id) == sessionId:
-        session.busy = false
-        session.requestId = 0
+        if session.activePrompts > 0: dec session.activePrompts
+        if session.activePrompts == 0: session.requestId = 0
         return
       session = session.next
 
 proc isPromptActive*(connection: Connection, sessionId: string): bool =
-  ## Inspect whether a session still awaits its prompt completion.
+  ## Inspect whether a session still awaits any prompt completion.
   withLock connection.lock:
     var session = connection.sessions
     while session != nil:
-      if localText(session.id) == sessionId: return session.busy and not session.closed
+      if localText(session.id) == sessionId: return session.activePrompts > 0 and not session.closed
       session = session.next
 
 proc sendError(connection: Connection, id: JsonNode, code: int, message: string,
@@ -867,18 +873,17 @@ proc handleLine(connection: Connection, line: string) =
       return
     var abandoned: PendingRequest
     withLock connection.lock:
-      var session = connection.sessions
-      while session != nil:
-        if node["id"].kind == JInt and session.requestId > 0 and
-            session.requestId == node["id"].getInt():
-          session.busy = false
-          session.requestId = 0
-        session = session.next
       var pending = connection.pending
       while pending != nil:
         if node["id"].kind == JInt and pending.id == node["id"].getInt():
           connection.settleElicitationLocked(node, true)
           let methodName = localText(pending.methodName)
+          if methodName == "session/prompt":
+            let session = connection.sessionLocked(localText(pending.sessionId))
+            if session != nil:
+              if session.activePrompts > 0: dec session.activePrompts
+              if session.activePrompts == 0 or session.requestId == pending.id:
+                session.requestId = 0
           if node.hasKey("result"):
             connection.applyResponseLocked(methodName, parseJson(localText(pending.params)),
               node["result"], pending.modeRevision)
@@ -887,7 +892,8 @@ proc handleLine(connection: Connection, line: string) =
             let session = connection.sessionLocked(localText(pending.sessionId), true)
             session.closed = true
             session.closing = false
-            session.busy = false
+            session.activePrompts = 0
+            session.requestId = 0
           if pending.response != nil:
             connection.failed = true
             connection.protocolFailure = true
