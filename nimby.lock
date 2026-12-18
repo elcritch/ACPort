@@ -1,1 +1,7 @@
+bearssl 0.2.15 https://github.com/status-im/nim-bearssl 38a5622be728fb083f6fe55c124502995b2f4e3d
+chronos 4.6.0 https://github.com/status-im/nim-chronos 4df99a511ad12ee90fe758004c22d9e6fac83e60
+httputils 0.5.1 https://github.com/status-im/nim-http-utils 7d771ca337bd3bf563f6834569d2a06085ac21f1
 jsony 1.1.6 https://github.com/treeform/jsony c5874fb71435e3ced8ee0025822e15f5d0e8e622
+results 0.5.1 https://github.com/arnetheduck/nim-results df8113dda4c2d74d460a8fa98252b0b771bf1f27
+stew 0.5.3 https://github.com/status-im/nim-stew 85c6e3131f44bee0f4b9884754599be0d95aefb7
+unittest2 0.2.6 https://github.com/status-im/nim-unittest2 299d1db9f758e24cf9bccd85f40a40fb1c17f480

@@ -260,6 +260,29 @@ suite "threaded stdio":
     check (getMonoTime() - started).inMilliseconds < 2000
     discard second.newSession(getTempDir(), timeoutMs = 5000)
 
+  test "close sends SIGTERM to subprocess descendants that keep running after stdin closes":
+    let
+      directory = createTempDir("acport-process-group-", "")
+      terminated = directory / "terminated"
+      ready = directory / "ready"
+    defer: removeDir(directory)
+    block:
+      let client = newAcpClient("tests", "1")
+      defer: client.close()
+      client.connect("sh", @["-c", """
+        (trap 'printf terminated > "$1"' TERM
+         printf ready > "$2"
+         sleep 8) &
+        child=$!
+        trap 'wait "$child"' TERM
+        wait "$child"
+      """, "acport-test", terminated, ready])
+      for attempt in 0 ..< 400:
+        if fileExists(ready): break
+        sleep(5)
+      check fileExists(ready)
+    check readFile(terminated) == "terminated"
+
   test "raw agent validates outgoing wire and fragmented Unicode input":
     let
       capture = newCapture()

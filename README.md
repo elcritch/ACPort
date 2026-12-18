@@ -14,7 +14,8 @@ own Nim agent for ACP-compatible clients. A sibling of
 [MCPort](https://github.com/monofuel/MCPort).
 
 The library supports **ACP v1 over Linux stdio**, using synchronous APIs and
-threads. Its only package dependency is [jsony](https://github.com/treeform/jsony).
+threads. It uses [jsony](https://github.com/treeform/jsony) for JSON and
+[Chronos](https://github.com/status-im/nim-chronos) for subprocess support.
 
 ## Try it
 
