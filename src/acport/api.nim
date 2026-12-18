@@ -1,6 +1,6 @@
 import
   std/[json, options, os, strtabs],
-  ./[auth_protocol, connection, elicitation_protocol, events_protocol, host_protocol, processes, protocol, session_protocol]
+  ./[auth_protocol, connection, elicitation_protocol, events_protocol, host_protocol, processes, protocol, session_protocol, stdio_handles]
 
 export RequestContext, LogHandler, getRequestId, isCancelled
 
@@ -785,11 +785,12 @@ proc isPromptActive*(session: AcpSession): bool =
 
 proc close*(client: AcpClient) =
   ## Stop connection threads, reap the owned process group, and release the client.
+  defer:
+    freeText(client.info)
+    freeText(client.launch)
+    freeText(client.initialization)
+    deallocShared(client)
   client.disconnect()
-  freeText(client.info)
-  freeText(client.launch)
-  freeText(client.initialization)
-  deallocShared(client)
 
 proc agentCapabilities(agent: AcpAgent): JsonNode =
   ## Build only capabilities backed by application handlers and explicit declarations.
@@ -951,7 +952,7 @@ proc newAcpAgent*(name: string, version: string, handlers: AgentHandlers,
 
 proc runStdioAgent*(agent: AcpAgent, workerThreads = DefaultWorkerThreads) =
   ## Serve the calling process's stdin/stdout until the client disconnects.
-  let connection = newConnection(0, 1, agentRequest, agentNotification,
+  let connection = newConnection(standardInput(), standardOutput(), agentRequest, agentNotification,
     agent, workerThreads = workerThreads)
   connection.waitClosed()
   connection.close()

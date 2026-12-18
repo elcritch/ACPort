@@ -1,7 +1,10 @@
 import
   std/[atomics, json, locks, monotimes, os, osproc, streams, strtabs, strutils, tempfiles, times, unittest],
   acport,
-  acport/connection
+  acport/connection,
+  ./fixture_paths
+
+when defined(windows): import std/winlean
 
 type
   Capture = object
@@ -40,6 +43,14 @@ proc capturedText(capture: ptr Capture): string =
   ## Copy callback-owned text into the asserting thread.
   withLock capture.lock: result = localText(capture.text)
 
+proc captureLog(userData: pointer, text: string) {.gcsafe.} =
+  ## Accumulate subprocess diagnostics independently of protocol updates.
+  let capture = cast[ptr Capture](userData)
+  withLock capture.lock:
+    let updated = sharedText(localText(capture.text) & text)
+    freeText(capture.text)
+    capture.text = updated
+
 proc decide(context: RequestContext, request: PermissionRequest,
     userData: pointer): PermissionOutcome {.gcsafe.} =
   ## Select known options or wait for protocol cancellation.
@@ -68,7 +79,7 @@ proc connectFixture(capture: ptr Capture): AcpClient =
   ## Start a fixture with callbacks and a bounded handshake.
   result = newAcpClient("tests", "1", ClientHandlers(onUpdate: captureUpdate,
     onPermission: decide, userData: capture))
-  result.connect(absolutePath("build/fixture-agent"))
+  result.connect(fixturePath("fixture-agent"))
   discard result.initialize(5000)
 
 proc rawSend(process: Process, value: JsonNode) =
@@ -118,7 +129,7 @@ suite "prompt readiness and headless authentication":
       defer: client.close()
       defer:
         withLock capture.lock: capture.holdUpdates = false
-      client.connect(absolutePath(if disconnect: "build/raw-agent" else: "build/fixture-agent"))
+      client.connect(fixturePath(if disconnect: "raw-agent" else: "fixture-agent"))
       discard client.initialize(5000)
       let session = client.newSession(directory, timeoutMs = 5000)
       var turn = session.startPrompt(@[textBlock(if disconnect: "reply-and-exit" else: "done")])
@@ -137,7 +148,7 @@ suite "prompt readiness and headless authentication":
     for mode in ["rpc-error", "bad-result", "invalid-response", "die"]:
       let client = newAcpClient("ready", "1")
       defer: client.close()
-      client.connect(absolutePath("build/raw-agent"))
+      client.connect(fixturePath("raw-agent"))
       discard client.initialize(5000)
       let session = client.newSession(getTempDir(), timeoutMs = 5000)
       var turn = session.startPrompt(@[textBlock(mode)])
@@ -175,14 +186,14 @@ suite "prompt readiness and headless authentication":
     block:
       let client = newAcpClient("auth", "1")
       defer: client.close()
-      client.connect(absolutePath("build/raw-agent"), @["auth-meta"])
+      client.connect(fixturePath("raw-agent"), @["auth-meta"])
       discard client.initialize(5000)
       client.authenticate("headless", 5000)
       client.authenticate("headless", 5000, meta = metadata)
     block:
       let client = newAcpClient("auth", "1")
       defer: client.close()
-      client.connect(absolutePath("build/fixture-agent"), @["auth"])
+      client.connect(fixturePath("fixture-agent"), @["auth"])
       discard client.initialize(5000)
       expect AcpRpcError: client.authenticate("fixture-key", 5000, meta = %*{"wrong":true})
       client.authenticate("fixture-key", 5000, meta = metadata)
@@ -219,7 +230,7 @@ suite "threaded stdio":
       client = newAcpClient("tests", "1")
     defer: removeDir(directory)
     defer: client.close()
-    client.connect(absolutePath("build/fixture-agent"), @["auth"])
+    client.connect(fixturePath("fixture-agent"), @["auth"])
     let info = client.initialize(5000)
     check info.authMethods.len == 1
     expect AcpRpcError: discard client.newSession(directory, timeoutMs = 5000)
@@ -237,12 +248,16 @@ suite "threaded stdio":
     defer: removeDir(directory)
     defer: freeCapture(capture)
     defer: client.close()
-    client.connect(absolutePath("build/raw-agent"), workingDir = directory,
+    let args = @["", "two words", "a\"b", "trailing slash \\", "雪🙂"]
+    client.connect(fixturePath("raw-agent"), args, workingDir = directory,
       environment = newStringTable("ACPORT_LAUNCH_TEST", "child-value", modeCaseSensitive))
     discard client.initialize(5000)
+    check client.requestExtension("_argv", newJObject(), 5000)["args"] == %args
     let session = client.newSession(directory, timeoutMs = 5000)
     discard session.prompt("cwd-env", 5000)
-    check capture.capturedText() == directory & ":child-value"
+    let reported = capture.capturedText()
+    check reported.endsWith(":child-value")
+    check sameFile(directory, reported[0 ..< reported.rfind(':')])
     check getCurrentDir() == parentDirectory
     check getEnv("ACPORT_LAUNCH_TEST") == ""
 
@@ -251,14 +266,51 @@ suite "threaded stdio":
       first = newAcpClient("first", "1")
       second = newAcpClient("second", "1")
     defer: second.close()
-    first.connect(absolutePath("build/raw-agent"))
+    first.connect(fixturePath("raw-agent"))
     discard first.initialize(5000)
-    second.connect(absolutePath("build/raw-agent"))
+    second.connect(fixturePath("raw-agent"))
     discard second.initialize(5000)
     let started = getMonoTime()
     first.close()
     check (getMonoTime() - started).inMilliseconds < 2000
     discard second.newSession(getTempDir(), timeoutMs = 5000)
+
+  test "stderr drains independently and close interrupts a blocked stdio write":
+    let capture = newCapture()
+    defer: freeCapture(capture)
+    var started: MonoTime
+    block:
+      let client = newAcpClient("blocked stdio", "1", ClientHandlers(onLog: captureLog, userData: capture))
+      defer: client.close()
+      client.connect(fixturePath("raw-agent"), @["blocked-stdio"])
+      discard client.initialize(5000)
+      for attempt in 0 ..< 1000:
+        if capture.capturedText().len >= 96 * 1024: break
+        sleep(5)
+      check capture.capturedText() == repeat('L', 96 * 1024)
+      expect AcpTimeoutError:
+        discard client.requestExtension("_blocked", %*{"payload": repeat('x', 1024 * 1024)}, 250)
+      started = getMonoTime()
+    check (getMonoTime() - started).inMilliseconds < 9000
+
+  when defined(windows):
+    test "close terminates descendants of an exited subprocess":
+      let capture = newCapture()
+      defer: freeCapture(capture)
+      var descendant: Handle
+      defer:
+        if descendant != 0: discard closeHandle(descendant)
+      block:
+        let client = newAcpClient("job cleanup", "1", ClientHandlers(onLog: captureLog, userData: capture))
+        defer: client.close()
+        client.connect(fixturePath("raw-agent"), @["launch-descendant"])
+        discard client.initialize(5000)
+        for attempt in 0 ..< 1000:
+          if capture.capturedText().endsWith("\n"): break
+          sleep(5)
+        descendant = openProcess(SYNCHRONIZE, 0, DWORD(parseInt(capture.capturedText().strip())))
+        check descendant != 0
+      check waitForSingleObject(descendant, 3000) == WAIT_OBJECT_0
 
   test "raw agent validates outgoing wire and fragmented Unicode input":
     let
@@ -266,7 +318,7 @@ suite "threaded stdio":
       client = newAcpClient("tests", "1", ClientHandlers(onUpdate: captureUpdate, userData: capture))
     defer: freeCapture(capture)
     defer: client.close()
-    client.connect(absolutePath("build/raw-agent"))
+    client.connect(fixturePath("raw-agent"))
     discard client.initialize(5000)
     let session = client.newSession(getTempDir(), timeoutMs = 5000)
     expect AcpProtocolError: discard client.newSession(getTempDir(), timeoutMs = 5000)
@@ -279,12 +331,12 @@ suite "threaded stdio":
     block:
       let client = newAcpClient("tests", "1")
       defer: client.close()
-      client.connect(absolutePath("build/raw-agent"), @["version-mismatch"])
+      client.connect(fixturePath("raw-agent"), @["version-mismatch"])
       expect AcpProtocolError: discard client.initialize(5000)
     for mode in ["die", "incomplete", "invalid-response"]:
       let client = newAcpClient("tests", "1")
       defer: client.close()
-      client.connect(absolutePath("build/raw-agent"))
+      client.connect(fixturePath("raw-agent"))
       discard client.initialize(5000)
       let session = client.newSession(getTempDir(), timeoutMs = 5000)
       if mode == "die":
@@ -382,7 +434,7 @@ suite "threaded stdio":
     expect AcpTransportError: discard handle.waitForPrompt(5000)
 
   test "raw peer checks identifiers, notification hygiene, and error behavior":
-    let process = startProcess(absolutePath("build/fixture-agent"), options = {})
+    let process = startProcess(fixturePath("fixture-agent"), options = {})
     defer:
       process.terminate()
       discard process.waitForExit()

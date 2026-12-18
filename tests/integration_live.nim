@@ -2,7 +2,7 @@ import
   std/[json, locks, monotimes, options, os, osproc, strtabs, strutils, tempfiles, times, unittest],
   acport,
   acport/connection,
-  ./agent_profiles
+  ./[agent_profiles, fixture_paths]
 
 type
   Capture = object
@@ -91,7 +91,7 @@ proc connectAgent(state: ptr Capture): AcpClient =
       onElicitationForm: if state.agent == claude: onForm else: nil,
       onElicitationUrl: if state.agent == claude: onUrl else: nil, userData: state))
   try:
-    result.connect(if state.relay: absolutePath("build/agent-relay") else: command.command,
+    result.connect(if state.relay: fixturePath("agent-relay") else: command.command,
       if state.relay: @[] else: command.args, environment = command.environment)
     let info = result.initialize(60_000)
     if not state.relay: state.agent.authenticateAgent(result, info)

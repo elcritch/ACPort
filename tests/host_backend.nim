@@ -1,7 +1,10 @@
 import
-  std/[locks, options, os, posix, strtabs, strutils, unicode],
+  std/[locks, options, os, strtabs, strutils, unicode],
   acport,
   acport/[connection, processes]
+
+when defined(windows): import std/winlean
+else: import std/posix
 
 type
   TestTerminal = ptr object
@@ -9,7 +12,7 @@ type
     child: ChildProcess
     limit: uint64
     bounded, truncated, finished, released: bool
-    exitCode: cint
+    exitCode: uint32
     signal: cint
     next: TestTerminal
   TestHost* = ptr object
@@ -24,12 +27,18 @@ proc newTestHost*(root: string): TestHost =
   initLock(result.lock)
   result.root = sharedText(root)
 
+proc stop(terminal: TestTerminal, force = false) =
+  ## Stop the fixture job or group while keeping its output available.
+  if terminal.finished: return
+  when defined(windows): terminal.child.terminate()
+  else: discard posix.kill(-terminal.child.pid, if force: SIGKILL else: SIGTERM)
+
 proc close*(host: TestHost) =
   ## Reap all fixture children after the owning ACP connection has joined its workers.
   var terminal = host.terminals
   while terminal != nil:
     let next = terminal.next
-    if not terminal.finished: discard posix.kill(-terminal.child.pid, SIGKILL)
+    terminal.stop(force = true)
     terminal.child.close()
     freeText(terminal.id)
     freeText(terminal.sessionId)
@@ -43,13 +52,13 @@ proc close*(host: TestHost) =
 proc checkedPath(host: TestHost, path: string): string =
   ## Constrain fixture file requests to the test's temporary directory.
   result = path.normalizedPath()
-  if not result.startsWith(localText(host.root) & "/"):
+  if not result.startsWith(localText(host.root).normalizedPath() & DirSep):
     raise rpcError(-32001, "Outside fixture root")
 
 proc readText(context: RequestContext, request: ReadTextFileRequest, data: pointer): ReadTextFileResponse {.gcsafe.} =
   ## Prefer a synthetic unsaved editor buffer, then apply one-based line slicing.
   let path = cast[TestHost](data).checkedPath(request.path)
-  let text = if path.endsWith("/unsaved.txt"): "α\nbuffer\nthree\n" else: readFile(path)
+  let text = if path.extractFilename() == "unsaved.txt": "α\nbuffer\nthree\n" else: readFile(path)
   if request.line.isNone and request.limit.isNone: result.content = text
   else:
     let lines = text.splitLines()
@@ -79,17 +88,25 @@ proc sync(terminal: TestTerminal) =
   for fd in [terminal.child.outputFd, terminal.child.errorFd]:
     while true:
       var buffer: array[4096, char]
-      let count = posix.read(fd, addr buffer[0], buffer.len)
+      when defined(windows):
+        var available, count: int32
+        if not peekNamedPipe(fd, lpTotalBytesAvail = addr available) or available == 0: break
+        if readFile(fd, addr buffer[0], min(available, int32(buffer.len)), addr count, nil) == 0: break
+      else:
+        let count = posix.read(fd, addr buffer[0], buffer.len)
       if count <= 0: break
       let offset = output.len
       output.setLen(offset + count)
       copyMem(addr output[offset], addr buffer[0], count)
   if not terminal.finished:
-    var status: cint
-    if waitpid(terminal.child.pid, status, WNOHANG) == terminal.child.pid:
-      terminal.finished = true
-      if WIFEXITED(status): terminal.exitCode = WEXITSTATUS(status)
-      elif WIFSIGNALED(status): terminal.signal = WTERMSIG(status)
+    when defined(windows):
+      terminal.finished = terminal.child.tryExitCode(terminal.exitCode)
+    else:
+      var status: cint
+      if waitpid(terminal.child.pid, status, WNOHANG) == terminal.child.pid:
+        terminal.finished = true
+        if WIFEXITED(status): terminal.exitCode = uint32(WEXITSTATUS(status))
+        elif WIFSIGNALED(status): terminal.signal = WTERMSIG(status)
   if terminal.bounded and uint64(output.len) > terminal.limit:
     var offset = output.len - int(terminal.limit)
     while offset < output.len and (uint8(output[offset]) and 0xc0) == 0x80: inc offset
@@ -101,16 +118,17 @@ proc sync(terminal: TestTerminal) =
 proc status(terminal: TestTerminal): TerminalExitStatus =
   ## Preserve normal and signal-based termination as distinct protocol values.
   if terminal.signal != 0: result.signal = some($terminal.signal)
-  else: result.exitCode = some(uint32(terminal.exitCode))
+  else: result.exitCode = some(terminal.exitCode)
 
 proc create(context: RequestContext, request: CreateTerminalRequest, data: pointer): CreateTerminalResponse {.gcsafe.} =
-  ## Launch a real Linux fixture process and return without waiting for exit.
+  ## Launch a fixture process and return without waiting for exit.
   let host = cast[TestHost](data)
   var env = newStringTable(modeCaseSensitive)
   for entry in request.env: env[entry.name] = entry.value
   var child = spawnAgent(request.command, request.args, request.cwd.get(""), env)
-  for fd in [child.outputFd, child.errorFd]:
-    discard fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) or O_NONBLOCK)
+  when not defined(windows):
+    for fd in [child.outputFd, child.errorFd]:
+      discard fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) or O_NONBLOCK)
   let terminal = cast[TestTerminal](allocShared0(sizeof(host.terminals[])))
   terminal.child = child
   terminal.sessionId = sharedText(request.sessionId)
@@ -160,7 +178,7 @@ proc kill(context: RequestContext, request: TerminalRequest, data: pointer): Emp
   withLock host.lock:
     let terminal = host.lookup(request)
     terminal.sync()
-    if not terminal.finished: discard posix.kill(-terminal.child.pid, SIGTERM)
+    terminal.stop()
   result.meta = request.meta
 
 proc release(context: RequestContext, request: TerminalRequest, data: pointer): EmptyMessage {.gcsafe.} =
@@ -169,7 +187,7 @@ proc release(context: RequestContext, request: TerminalRequest, data: pointer): 
   withLock host.lock:
     let terminal = host.lookup(request)
     terminal.sync()
-    if not terminal.finished: discard posix.kill(-terminal.child.pid, SIGKILL)
+    terminal.stop(force = true)
     terminal.released = true
   result.meta = request.meta
 

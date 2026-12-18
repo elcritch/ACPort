@@ -1,8 +1,11 @@
 import
-  std/[json, locks, options, os, osproc, posix, streams, strtabs, tempfiles, unittest],
+  std/[json, locks, options, os, osproc, streams, strtabs, tempfiles, unittest],
   acport,
   acport/connection,
-  ./host_backend
+  ./[fixture_paths, host_backend]
+
+when defined(posix):
+  import std/posix
 
 type Capture = ptr object
   lock: Lock
@@ -10,16 +13,73 @@ type Capture = ptr object
   invocation, failInitialization: SharedText
   notices, compactions, authCalls: int
   authCode: uint32
-  authSignal, authCancel, breakReconnect: bool
+  authSignal, authCancel, skipAuthProcess: bool
 
-proc openPty(master, slave: ptr cint, name: cstring, term, size: pointer): cint
-  {.importc: "openpty", header: "<pty.h>".}
+when defined(posix):
+  const PtyHeader = when defined(macosx): "<util.h>" else: "<pty.h>"
 
-proc spawnChdir(actions: var Tposix_spawn_file_actions, directory: cstring): cint
-  {.importc: "posix_spawn_file_actions_addchdir_np", header: "<spawn.h>".}
+  proc openPty(master, slave: ptr cint, name: cstring, term, size: pointer): cint
+    {.importc: "openpty", header: PtyHeader.}
+
+  proc spawnChdir(actions: var Tposix_spawn_file_actions, directory: cstring): cint
+    {.importc: "posix_spawn_file_actions_addchdir_np", header: "<spawn.h>".}
+
+proc runAuthFixture(invocation: TerminalAuthInvocation): TerminalExitStatus =
+  ## Execute the authentication fixture using the client-supplied launch context.
+  when defined(windows):
+    let process = startProcess(invocation.command, workingDir = invocation.workingDir,
+      args = invocation.args, env = invocation.environment, options = {poParentStreams})
+    defer: process.close()
+    result.exitCode = some(uint32(process.waitForExit()))
+  else:
+    var master, slave: cint
+    if openPty(addr master, addr slave, nil, nil, nil) != 0: raiseOSError(osLastError())
+    defer:
+      discard posix.close(master)
+      discard posix.close(slave)
+    for fd in [master, slave]: discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+    var actions: Tposix_spawn_file_actions
+    var attributes: Tposix_spawnattr
+    let initCode = posix_spawn_file_actions_init(actions)
+    if initCode != 0: raiseOSError(OSErrorCode(initCode))
+    defer: discard posix_spawn_file_actions_destroy(actions)
+    let attrCode = posix_spawnattr_init(attributes)
+    if attrCode != 0: raiseOSError(OSErrorCode(attrCode))
+    defer: discard posix_spawnattr_destroy(attributes)
+    let chdirCode = spawnChdir(actions, invocation.workingDir.cstring)
+    if chdirCode != 0: raiseOSError(OSErrorCode(chdirCode))
+    for fd in 0.cint .. 2.cint:
+      let code = posix_spawn_file_actions_adddup2(actions, slave, fd)
+      if code != 0: raiseOSError(OSErrorCode(code))
+    var environment: seq[string]
+    for key, value in invocation.environment: environment.add(key & "=" & value)
+    let argv = allocCStringArray(@[invocation.command] & invocation.args)
+    let envp = allocCStringArray(environment)
+    defer:
+      deallocCStringArray(argv)
+      deallocCStringArray(envp)
+    var pid: Pid
+    let code = posix_spawnp(pid, invocation.command.cstring, actions, attributes, argv, envp)
+    if code != 0: raiseOSError(OSErrorCode(code))
+    var status: cint
+    while waitpid(pid, status, 0) < 0:
+      if errno != EINTR: raiseOSError(osLastError())
+    if WIFEXITED(status): result.exitCode = some(uint32(WEXITSTATUS(status)))
+    else: result.signal = some($WTERMSIG(status))
+    if result.exitCode.get(1) != 0:
+      discard fcntl(master, F_SETFL, fcntl(master, F_GETFL) or O_NONBLOCK)
+      var diagnostic = ""
+      while true:
+        var buffer: array[4096, char]
+        let count = posix.read(master, addr buffer[0], buffer.len)
+        if count <= 0: break
+        let offset = diagnostic.len
+        diagnostic.setLen(offset + count)
+        copyMem(addr diagnostic[offset], addr buffer[0], count)
+      raise newException(AcpError, "Fixture terminal login failed: " & diagnostic)
 
 proc terminalAuth(invocation: TerminalAuthInvocation, data: pointer): TerminalExitStatus {.gcsafe.} =
-  ## Execute only the fixture agent attached to a real Linux PTY, without opening desktop UI.
+  ## Record the authentication invocation and exercise host-owned process launch.
   let state = cast[Capture](data)
   withLock state.lock:
     inc state.authCalls
@@ -31,54 +91,8 @@ proc terminalAuth(invocation: TerminalAuthInvocation, data: pointer): TerminalEx
     if state.authCancel: raise newException(AcpCancelledError, "Fixture auth cancelled")
     if state.authSignal: return TerminalExitStatus(signal: some("SIGTERM"))
     if state.authCode != 0: return TerminalExitStatus(exitCode: some(state.authCode))
-    if state.breakReconnect:
-      removeFile(invocation.command)
-      return TerminalExitStatus(exitCode: some(0'u32))
-  var master, slave: cint
-  if openPty(addr master, addr slave, nil, nil, nil) != 0: raiseOSError(osLastError())
-  defer:
-    discard posix.close(master)
-    discard posix.close(slave)
-  for fd in [master, slave]: discard fcntl(fd, F_SETFD, FD_CLOEXEC)
-  var actions: Tposix_spawn_file_actions
-  var attributes: Tposix_spawnattr
-  let initCode = posix_spawn_file_actions_init(actions)
-  if initCode != 0: raiseOSError(OSErrorCode(initCode))
-  defer: discard posix_spawn_file_actions_destroy(actions)
-  let attrCode = posix_spawnattr_init(attributes)
-  if attrCode != 0: raiseOSError(OSErrorCode(attrCode))
-  defer: discard posix_spawnattr_destroy(attributes)
-  let chdirCode = spawnChdir(actions, invocation.workingDir.cstring)
-  if chdirCode != 0: raiseOSError(OSErrorCode(chdirCode))
-  for fd in 0.cint .. 2.cint:
-    let code = posix_spawn_file_actions_adddup2(actions, slave, fd)
-    if code != 0: raiseOSError(OSErrorCode(code))
-  var environment: seq[string]
-  for key, value in invocation.environment: environment.add(key & "=" & value)
-  let argv = allocCStringArray(@[invocation.command] & invocation.args)
-  let envp = allocCStringArray(environment)
-  defer:
-    deallocCStringArray(argv)
-    deallocCStringArray(envp)
-  var pid: Pid
-  let code = posix_spawnp(pid, invocation.command.cstring, actions, attributes, argv, envp)
-  if code != 0: raiseOSError(OSErrorCode(code))
-  var status: cint
-  while waitpid(pid, status, 0) < 0:
-    if errno != EINTR: raiseOSError(osLastError())
-  if WIFEXITED(status): result.exitCode = some(uint32(WEXITSTATUS(status)))
-  else: result.signal = some($WTERMSIG(status))
-  if result.exitCode.get(1) != 0:
-    discard fcntl(master, F_SETFL, fcntl(master, F_GETFL) or O_NONBLOCK)
-    var diagnostic = ""
-    while true:
-      var buffer: array[4096, char]
-      let count = posix.read(master, addr buffer[0], buffer.len)
-      if count <= 0: break
-      let offset = diagnostic.len
-      diagnostic.setLen(offset + count)
-      copyMem(addr diagnostic[offset], addr buffer[0], count)
-    raise newException(AcpError, "Fixture terminal login failed: " & diagnostic)
+    if state.skipAuthProcess: return TerminalExitStatus(exitCode: some(0'u32))
+  result = runAuthFixture(invocation)
   if result.exitCode.get(1) == 0 and state.failInitialization != nil:
     writeFile(localText(state.failInitialization), "fail next initialize")
 
@@ -114,7 +128,7 @@ proc connect(state: Capture, minimal = false, command = ""): AcpClient =
   environment["ACPORT_AUTH_OVERRIDE"] = "base"
   environment["ACPORT_AUTH_CWD"] = getTempDir()
   if state.failInitialization != nil: environment["ACPORT_INIT_FAIL_FILE"] = localText(state.failInitialization)
-  result.connect(if command.len > 0: command else: absolutePath("build/coverage-agent"),
+  result.connect(if command.len > 0: command else: fixturePath("coverage-agent"),
     args = if minimal: @["minimal"] else: @[], workingDir = getTempDir(), environment = environment,
     workerThreads = 1)
   discard result.initialize(5000, extensionCapabilities = %*{"saved": true}, meta = %*{"initialize": true})
@@ -196,7 +210,7 @@ suite "negotiated session features":
     check first.prompt(rich, 5000).stopReason == endTurn
 
   test "unsupported fields are rejected before handlers and minimal capabilities remain absent":
-    let process = startProcess(absolutePath("build/coverage-agent"), args = @["minimal"], options = {})
+    let process = startProcess(fixturePath("coverage-agent"), args = @["minimal"], options = {})
     defer:
       process.inputStream.close()
       discard process.waitForExit(5000)
@@ -211,7 +225,7 @@ suite "negotiated session features":
     check process.rpc("authenticate", %*{"methodId": "terminal"})["error"]["code"].getInt() == InvalidParams
 
   test "unsupported modes and nontext system prompts fail without creating sessions":
-    let process = startProcess(absolutePath("build/coverage-agent"), options = {})
+    let process = startProcess(fixturePath("coverage-agent"), options = {})
     defer:
       process.inputStream.close()
       discard process.waitForExit(5000)
@@ -226,7 +240,7 @@ suite "negotiated session features":
     check process.rpc("session/resume", %*{"sessionId": "saved", "cwd": "/tmp"}).hasKey("result")
 
   test "append is supported without implicitly advertising override":
-    let process = startProcess(absolutePath("build/coverage-agent"), args = @["append-only"], options = {})
+    let process = startProcess(fixturePath("coverage-agent"), args = @["append-only"], options = {})
     defer:
       process.inputStream.close()
       discard process.waitForExit(5000)
@@ -297,13 +311,13 @@ suite "negotiated session features":
   test "optional events cannot be sent to a client that did not opt in":
     let client = newAcpClient("no-events", "1")
     defer: client.close()
-    client.connect(absolutePath("build/coverage-agent"))
+    client.connect(fixturePath("coverage-agent"))
     discard client.initialize(5000)
     let session = client.newSession(getTempDir(), timeoutMs = 5000)
     expect AcpRpcError: discard session.prompt("events", 5000)
     check session.getCompactions().len == 0
 
-suite "Linux callback-backed host operations":
+suite "callback-backed host operations":
   test "filesystem capabilities are independent and unadvertised helper calls fail":
     let root = createTempDir("acport-readonly-", "")
     defer: removeDir(root)
@@ -312,7 +326,7 @@ suite "Linux callback-backed host operations":
     let client = newAcpClient("read-only", "1",
       ClientHandlers(onReadTextFile: host.handlers().onReadTextFile, userData: host))
     defer: client.close()
-    client.connect(absolutePath("build/coverage-agent"))
+    client.connect(fixturePath("coverage-agent"))
     discard client.initialize(5000)
     let caps = client.requestExtension("_caps", newJObject(), 5000)["clientCapabilities"]
     check caps["fs"] == %*{"readTextFile": true, "writeTextFile": false}
@@ -331,15 +345,15 @@ suite "Linux callback-backed host operations":
     let client = newAcpClient("relay-host", "1", host.handlers())
     defer: client.close()
     let environment = newStringTable("ACPORT_TEST_AGENT", "codex", "ACPORT_TEST_HOST_IO", "1",
-      "ACPORT_TEST_FIXTURE", absolutePath("build/coverage-agent"), modeCaseSensitive)
-    client.connect(absolutePath("build/agent-relay"), environment = environment)
+      "ACPORT_TEST_FIXTURE", fixturePath("coverage-agent"), modeCaseSensitive)
+    client.connect(fixturePath("agent-relay"), environment = environment)
     discard client.initialize(5000)
     let session = client.newSession(root, timeoutMs = 5000)
     let file = %*{"sessionId": session.id, "path": root / "relay.txt", "content": "relay"}
     discard client.hostCall("fs/write_text_file", file)
     check client.hostCall("fs/read_text_file", file)["content"].getStr() == "relay"
     let terminal = client.hostCall("terminal/create", %*{"sessionId": session.id,
-      "command": "/bin/sh", "args": ["-c", "printf relay; exit 0"]})["terminalId"].getStr()
+      "command": fixturePath("coverage-agent"), "args": ["--terminal-fixture", "relay"]})["terminalId"].getStr()
     let params = %*{"sessionId": session.id, "terminalId": terminal}
     check client.hostCall("terminal/wait_for_exit", params)["exitCode"].getInt() == 0
     check client.hostCall("terminal/output", params)["output"].getStr() == "relay"
@@ -353,7 +367,7 @@ suite "Linux callback-backed host operations":
     defer: host.close()
     let client = newAcpClient("host", "1", host.handlers())
     defer: client.close()
-    client.connect(absolutePath("build/coverage-agent"))
+    client.connect(fixturePath("coverage-agent"))
     discard client.initialize(5000)
     let session = client.newSession(root, timeoutMs = 5000)
     let file = %*{"sessionId": session.id, "path": root / "file.txt", "content": "α\nβ\n", "_meta": {"file": true}}
@@ -361,8 +375,8 @@ suite "Linux callback-backed host operations":
     check readFile(root / "file.txt") == "α\nβ\n"
     check client.hostCall("fs/read_text_file", %*{"sessionId": session.id, "path": root / "file.txt"})["content"].getStr() == "α\nβ\n"
     expect AcpRpcError: discard client.hostCall("fs/read_text_file", %*{"sessionId": session.id, "path": "/outside"})
-    let terminal = client.hostCall("terminal/create", %*{"sessionId": session.id, "command": "/bin/sh",
-      "args": ["-c", "printf '%s' \"$ACPORT_UNICODE\"; exit 7"], "env": [{"name": "ACPORT_UNICODE", "value": "αβγδ"}],
+    let terminal = client.hostCall("terminal/create", %*{"sessionId": session.id, "command": fixturePath("coverage-agent"),
+      "args": ["--terminal-fixture", "unicode"], "env": [{"name": "ACPORT_UNICODE", "value": "αβγδ"}],
       "cwd": root, "outputByteLimit": 5})["terminalId"].getStr()
     let params = %*{"sessionId": session.id, "terminalId": terminal}
     check client.hostCall("terminal/wait_for_exit", params)["exitCode"].getInt() == 7
@@ -383,7 +397,7 @@ suite "Linux callback-backed host operations":
       defer: host.close()
       let client = newAcpClient("wire", "1", host.handlers())
       defer: client.close()
-      client.connect(absolutePath("build/coverage-raw"), @[mode], workerThreads = 1)
+      client.connect(fixturePath("coverage-raw"), @[mode], workerThreads = 1)
       discard client.initialize(5000)
       let session = client.newSession(root, timeoutMs = 5000)
       var turn = session.startPrompt(@[textBlock("host")])
@@ -402,7 +416,7 @@ suite "Linux callback-backed host operations":
     let host = newTestHost(root)
     defer: host.close()
     let client = newAcpClient("disconnect", "1", host.handlers())
-    client.connect(absolutePath("build/coverage-raw"), workerThreads = 1)
+    client.connect(fixturePath("coverage-raw"), workerThreads = 1)
     discard client.initialize(5000)
     let session = client.newSession(root, timeoutMs = 5000)
     var turn = session.startPrompt(@[textBlock("host")])
@@ -417,7 +431,7 @@ suite "Linux callback-backed host operations":
   test "unsupported host methods are not advertised or dispatched":
     let client = newAcpClient("unsupported", "1")
     defer: client.close()
-    client.connect(absolutePath("build/coverage-raw"), @["unsupported"])
+    client.connect(fixturePath("coverage-raw"), @["unsupported"])
     discard client.initialize(5000)
     let session = client.newSession(getTempDir(), timeoutMs = 5000)
     check session.prompt("host", 5000).stopReason == endTurn
@@ -436,7 +450,7 @@ suite "terminal authentication":
     discard client.authenticateTerminal("terminal", 5000)
     check parseJson(localText(state.invocation))["args"] == %*["minimal", "--terminal-auth"]
 
-  test "successful PTY login restores initialization and invalidates old session handles":
+  test "successful terminal login restores initialization and invalidates old session handles":
     let state = newCapture()
     defer: state.close()
     let client = state.connect()
@@ -479,18 +493,22 @@ suite "terminal authentication":
   test "failed respawn leaves a disconnected client that can explicitly connect again":
     let root = createTempDir("acport-auth-", "")
     defer: removeDir(root)
-    let executable = root / "fixture"
-    copyFile(absolutePath("build/coverage-agent"), executable)
-    setFilePermissions(executable, {fpUserRead, fpUserWrite, fpUserExec})
+    let
+      command = root.extractFilename().addFileExt(ExeExt)
+      executable = root / command
+      originalPath = getEnv("PATH")
+    copyFile(fixturePath("coverage-agent"), executable)
+    when defined(posix): setFilePermissions(executable, {fpUserRead, fpUserWrite, fpUserExec})
     let state = newCapture()
     defer: state.close()
-    let client = state.connect(command = executable)
+    putEnv("PATH", root & PathSep & originalPath)
+    defer: putEnv("PATH", originalPath)
+    let client = state.connect(command = command)
     defer: client.close()
-    state.breakReconnect = true
-    # Return success without launching the removed fixture so only respawn fails.
-    state.authCode = 0
+    putEnv("PATH", originalPath)
+    state.skipAuthProcess = true
     expect OSError: discard client.authenticateTerminal("terminal", 5000)
-    client.connect(absolutePath("build/coverage-agent"))
+    client.connect(fixturePath("coverage-agent"))
     discard client.initialize(5000)
 
   test "failed reinitialization cleans up the replacement connection":
@@ -502,5 +520,5 @@ suite "terminal authentication":
     let client = state.connect()
     defer: client.close()
     expect AcpTransportError: discard client.authenticateTerminal("terminal", 5000)
-    client.connect(absolutePath("build/coverage-agent"))
+    client.connect(fixturePath("coverage-agent"))
     discard client.initialize(5000)

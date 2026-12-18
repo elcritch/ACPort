@@ -1,7 +1,8 @@
 import
   std/[json, locks, options, os, osproc, streams, strutils, unittest],
   acport,
-  acport/connection
+  acport/connection,
+  ./fixture_paths
 
 type Capture = object
   lock: Lock
@@ -52,7 +53,7 @@ proc connect(capture: ptr Capture = nil, style = ""): AcpClient =
   ## Launch a session fixture with a one-thread prompt pool.
   result = newAcpClient("sessions", "1", ClientHandlers(onUpdate: update,
     onPermission: permission, userData: capture))
-  result.connect(absolutePath("build/session-agent"), if style == "": @[] else: @[style])
+  result.connect(fixturePath("session-agent"), if style == "": @[] else: @[style])
   discard result.initialize(5000)
 
 suite "session configuration codecs":
@@ -101,7 +102,7 @@ suite "session management":
     let client = newAcpClient("late", "1", ClientHandlers(onUpdate: update, userData: capture))
     defer: client.close()
     capture.client = client
-    client.connect(absolutePath("build/raw-agent"), @["sessions"])
+    client.connect(fixturePath("raw-agent"), @["sessions"])
     discard client.initialize(5000)
     let session = client.newSession(getTempDir(), timeoutMs = 5000)
     let page = client.listSessions(timeoutMs = 5000)
@@ -262,7 +263,7 @@ suite "session management":
     check turn.waitForPrompt(5000).stopReason == cancelled
 
   test "raw peers without boolean support see filtered catalogs":
-    let process = startProcess(absolutePath("build/session-agent"), options = {})
+    let process = startProcess(fixturePath("session-agent"), options = {})
     defer:
       process.inputStream.close()
       discard process.waitForExit(5000)

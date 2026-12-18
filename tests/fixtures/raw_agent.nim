@@ -1,6 +1,8 @@
 import
   std/[json, os, strutils]
 
+when defined(windows): import std/osproc
+
 proc send(node: JsonNode, fragmented = false) =
   ## Emit independent wire messages, optionally splitting UTF-8 across writes.
   let message = $node & "\n"
@@ -18,6 +20,10 @@ proc receive(): JsonNode =
 
 proc main() =
   ## Act as a raw JSON-RPC peer without importing ACPort or jsony.
+  when defined(windows):
+    if paramCount() > 0 and paramStr(1) == "descendant":
+      sleep(20_000)
+      quit(0)
   let initialization = receive()
   let sessionTests = paramCount() > 0 and paramStr(1) == "sessions"
   let authTests = paramCount() > 0 and paramStr(1) == "auth-meta"
@@ -29,6 +35,18 @@ proc main() =
     "protocolVersion": (if paramCount() > 0 and paramStr(1) == "version-mismatch": 2 else: 1),
     "agentCapabilities": (if sessionTests: %*{"sessionCapabilities":{"close":{}, "list":{}}} else: newJObject()),
     "authMethods": (if authTests: %*[{"id":"headless", "name":"Headless"}] else: newJArray())}})
+  if paramCount() > 0 and paramStr(1) == "blocked-stdio":
+    stderr.write(repeat('L', 96 * 1024))
+    stderr.flushFile()
+    sleep(12_000)
+    quit(0)
+  when defined(windows):
+    if paramCount() > 0 and paramStr(1) == "launch-descendant":
+      let child = startProcess(getAppFilename(), args = @["descendant"], options = {poParentStreams})
+      stderr.writeLine($child.processID())
+      stderr.flushFile()
+      child.close()
+      quit(0)
   var lateConfig: JsonNode
   proc catalog(value: string): JsonNode =
     ## Build a catalog independently of ACPort's codecs.
@@ -41,7 +59,9 @@ proc main() =
     if not request.hasKey("id"):
       doAssert methodName in ["session/cancel", "$/cancel_request"]
       continue
-    if methodName == "authenticate":
+    if methodName == "_argv":
+      send(%*{"jsonrpc": "2.0", "id": request["id"], "result": {"args": commandLineParams()}})
+    elif methodName == "authenticate":
       doAssert authTests
       doAssert request["params"]["methodId"].getStr() == "headless"
       if request["params"].hasKey("_meta"):

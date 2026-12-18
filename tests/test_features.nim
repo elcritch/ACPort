@@ -1,7 +1,8 @@
 import
   std/[json, locks, options, os, osproc, streams, unittest],
   acport,
-  acport/connection
+  acport/connection,
+  ./fixture_paths
 
 type Capture = object
   lock: Lock
@@ -90,7 +91,7 @@ proc connect(state: ptr Capture, form = true, url = true, raw = false): AcpClien
     onElicitationForm: if form: elicit else: nil, onElicitationUrl: if url: elicit else: nil,
     onElicitationComplete: completed, userData: state))
   state.client = result
-  result.connect(absolutePath(if raw: "build/features-raw" else: "build/features-agent"))
+  result.connect(fixturePath(if raw: "features-raw" else: "features-agent"))
   let info = result.initialize(5000, extensionCapabilities = %*{"client-feature":true}, meta = %*{"client":1})
   if not raw:
     doAssert info.agentCapabilities["_meta"] == %*{"feature":true}
@@ -286,7 +287,7 @@ suite "elicitation runtime":
     block:
       let client = newAcpClient("no-elicitation", "1")
       defer: client.close()
-      client.connect(absolutePath("build/features-raw"), @["unsupported"])
+      client.connect(fixturePath("features-raw"), @["unsupported"])
       discard client.initialize(5000)
       let session = client.newSession(getTempDir(), timeoutMs = 5000)
       check session.prompt("unsupported", 5000).stopReason == endTurn
@@ -309,7 +310,7 @@ suite "elicitation runtime":
     check client.requestExtension("_echo", %"alive", 5000).getStr() == "alive"
 
   test "raw caller IDs, unprefixed methods and notification response hygiene":
-    let process = startProcess(absolutePath("build/features-agent"), options = {})
+    let process = startProcess(fixturePath("features-agent"), options = {})
     defer:
       process.inputStream.close()
       discard process.waitForExit(5000)

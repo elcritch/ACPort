@@ -1,6 +1,6 @@
 # ACP v1 coverage
 
-ACPort 1.3 targets Linux stdio and the stable v1 schema at
+ACPort targets Linux, macOS, and Windows stdio and the stable v1 schema at
 [`c392d7e9d1de01337b749c0070929933e9f6f09f`](https://github.com/agentclientprotocol/agent-client-protocol/blob/c392d7e9d1de01337b749c0070929933e9f6f09f/schema/v1/schema.json).
 All 25 named methods/notifications in that snapshot have dispatch or routing
 support. This is an endpoint inventory, not a claim of formal ACP certification
@@ -31,7 +31,7 @@ when installed or explicitly declared.
 | `session/request_permission` | `requestPermission`, `onPermission` | `test_stdio`, `test_sessions` |
 | `fs/read_text_file` | `readTextFile`, `onReadTextFile` | `test_coverage`: ranges, buffers, raw wire, relay |
 | `fs/write_text_file` | `writeTextFile`, `onWriteTextFile` | `test_coverage`: file policy, raw wire, relay |
-| `terminal/create` | `createTerminal`, `onCreateTerminal` | `test_coverage`: real Linux child, env/cwd, relay |
+| `terminal/create` | `createTerminal`, `onCreateTerminal` | `test_coverage`: real child process, env/cwd, relay |
 | `terminal/output` | `terminalOutput`, `onTerminalOutput` | `test_coverage`: retained UTF-8 output and exit status |
 | `terminal/wait_for_exit` | `waitForTerminalExit`, `onWaitForTerminalExit` | `test_coverage`: normal/signal exit and cancellation |
 | `terminal/kill` | `killTerminal`, `onKillTerminal` | `test_coverage`: worker saturation and retained identity |
@@ -66,9 +66,9 @@ exhaustive compatibility guarantee: malformed known payloads can raise errors.
 ## Verification boundaries
 
 `make test-arc` and `make test-orc` run all deterministic suites, including raw
-peers independent of ACPort codecs, real Linux child processes, an interactive
-PTY authentication fixture, and a two-hop host-I/O relay. Fixture credentials and
-history isolate logout/deletion tests from real accounts.
+peers independent of ACPort codecs, real child processes, terminal authentication,
+and a two-hop host-I/O relay. The POSIX authentication fixture uses a PTY. Fixture
+credentials and history isolate logout/deletion tests from real accounts.
 
 `make integration-test` exercises real Codex, Grok, and Claude, directly and
 through the agent/client relay. It verifies streaming, sessions, configuration,
@@ -84,4 +84,4 @@ creating a session. `ACPORT_TEST_FIXTURE` selects the deterministic backend with
 provider authentication. This is test infrastructure, not a general proxy product.
 
 macOS/Windows, remote HTTP/WebSocket transports, ACP v2, draft/vendor extensions,
-and production filesystem/process/PTY backends are outside the Linux 1.x surface.
+and production filesystem/process/PTY backends are outside the 1.x surface.

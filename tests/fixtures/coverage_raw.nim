@@ -41,8 +41,9 @@ proc main() =
     let write = call("write", "fs/write_text_file", %*{"sessionId": "raw-coverage", "path": root / "written.txt",
       "content": "wire text", "_meta": {"write": true}})
     doAssert write["result"]["_meta"] == %*{"write": true}
-    let create = call("create", "terminal/create", %*{"sessionId": "raw-coverage", "command": "/bin/sh",
-      "args": ["-c", "printf ready; sleep 30"], "cwd": root, "outputByteLimit": 5,
+    let executable = getAppDir() / "coverage-agent".addFileExt(ExeExt)
+    let create = call("create", "terminal/create", %*{"sessionId": "raw-coverage", "command": executable,
+      "args": ["--terminal-fixture", "wait"], "cwd": root, "outputByteLimit": 5,
       "env": [{"name": "ACPORT_TERMINAL_TEST", "value": "yes"}], "_meta": {"create": true}})
     doAssert create["result"]["_meta"] == %*{"create": true}
     let terminal = create["result"]["terminalId"].getStr()
@@ -68,15 +69,18 @@ proc main() =
         let reply = receive()
         if reply["id"].getStr() == "waiting":
           if mode == "release-wait": doAssert reply.hasKey("error")
-          else: doAssert reply["result"]["signal"].kind == JString
+          else:
+            when defined(windows): doAssert reply["result"]["exitCode"].getInt() == 1
+            else: doAssert reply["result"]["signal"].kind == JString
           seenWait = true
         elif reply["id"].getStr() == "kill":
           doAssert reply["result"]["_meta"] == %*{"control": true}
           seenKill = true
       doAssert seenKill and seenWait
       if mode != "release-wait":
-        let retained = call("retained", "terminal/output", params)
-        doAssert retained["result"]["exitStatus"]["signal"].kind == JString
+        let retained = call("retained", "terminal/output", params)["result"]["exitStatus"]
+        when defined(windows): doAssert retained["exitCode"].getInt() == 1
+        else: doAssert retained["signal"].kind == JString
     if mode != "release-wait": discard call("release", "terminal/release", params)
     let invalid = call("released", "terminal/output", params)
     doAssert invalid["error"]["code"].getInt() == -32602

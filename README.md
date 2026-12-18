@@ -13,13 +13,17 @@ It works both ways: connect your application to existing agents, or build your
 own Nim agent for ACP-compatible clients. A sibling of
 [MCPort](https://github.com/monofuel/MCPort).
 
-The library supports **ACP v1 over Linux stdio**, using synchronous APIs and
-threads. Its only package dependency is [jsony](https://github.com/treeform/jsony).
+The library supports **ACP v1 over stdio on Linux, macOS, and Windows**, using
+synchronous APIs and threads. Its only package dependency is
+[jsony](https://github.com/treeform/jsony).
 
 ## Try it
 
-Requires Linux, Nim 2.0+, Nimby 0.2.3+ and Make. To connect to an existing agent,
-its ACP executable must be installed and authenticated separately.
+Requires Linux, macOS 10.15 or later, or Windows, plus Nim 2.0+,
+Nimby 0.2.3+, GNU Make and a POSIX shell such as the MSYS2 shell on Windows.
+To connect to an existing agent, install and authenticate its ACP executable
+separately. On Windows, pass an executable and its arguments, such as `node.exe`
+followed by a JavaScript adapter's entry point.
 
 ```sh
 mkdir acport-workspace

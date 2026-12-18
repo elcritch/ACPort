@@ -1,6 +1,22 @@
 import
-  std/[json, locks, monotimes, os, posix, times, unicode],
-  ./[elicitation_protocol, events_protocol, protocol, session_protocol]
+  std/[json, locks, monotimes, os, times, unicode],
+  ./[elicitation_protocol, events_protocol, protocol, session_protocol, stdio_handles]
+
+when defined(windows):
+  import std/winlean
+
+  const
+    ErrorBrokenPipe = 109'i32
+    ErrorNoData = 232'i32
+    ErrorPipeNotConnected = 233'i32
+    ErrorTimeout = 1460'i32
+
+  proc cancelSynchronousIo(thread: Handle): WINBOOL
+    {.stdcall, dynlib: "kernel32", importc: "CancelSynchronousIo".}
+  proc sleepConditionVariable(condition: var Cond, lock: var Lock, milliseconds: DWORD): WINBOOL
+    {.stdcall, dynlib: "kernel32", importc: "SleepConditionVariableCS".}
+else:
+  import std/posix
 
 type
   SharedText* = ptr object
@@ -68,8 +84,11 @@ type
   ConnectionObj = object
     lock: Lock
     changed: Cond
-    inputFd, outputFd, errorFd: cint
-    originalFlags: array[3, cint]
+    inputFd, outputFd, errorFd: StdioHandle
+    when defined(windows):
+      logReader: Thread[Connection]
+    else:
+      originalFlags: array[3, cint]
     closing, failed: bool
     failure: SharedText
     protocolFailure: bool
@@ -610,14 +629,21 @@ proc timedWait(connection: Connection, milliseconds: int) =
   if milliseconds <= 0:
     wait(connection.changed, connection.lock)
   else:
-    var deadline: Timespec
-    discard clock_gettime(CLOCK_REALTIME, deadline)
-    deadline.tv_nsec += clong(milliseconds mod 1000) * 1_000_000
-    deadline.tv_sec = posix.Time(clong(deadline.tv_sec) + milliseconds div 1000 + int(deadline.tv_nsec div 1_000_000_000))
-    deadline.tv_nsec = deadline.tv_nsec mod 1_000_000_000
-    let code = pthread_cond_timedwait(cast[ptr Pthread_cond](addr connection.changed),
-      cast[ptr Pthread_mutex](addr connection.lock), addr deadline)
-    if code != 0 and code != ETIMEDOUT: raiseOSError(OSErrorCode(code))
+    when defined(windows):
+      # INFINITE is reserved by Win32. The caller rechecks its monotonic deadline.
+      let timeout = cast[DWORD](uint32(min(milliseconds.int64, 0xFFFFFFFE'i64)))
+      if sleepConditionVariable(connection.changed, connection.lock, timeout) == 0:
+        let error = osLastError()
+        if error != OSErrorCode(ErrorTimeout): raiseOSError(error)
+    else:
+      var deadline: Timespec
+      discard clock_gettime(CLOCK_REALTIME, deadline)
+      deadline.tv_nsec += clong(milliseconds mod 1000) * 1_000_000
+      deadline.tv_sec = posix.Time(clong(deadline.tv_sec) + milliseconds div 1000 + int(deadline.tv_nsec div 1_000_000_000))
+      deadline.tv_nsec = deadline.tv_nsec mod 1_000_000_000
+      let code = pthread_cond_timedwait(cast[ptr Pthread_cond](addr connection.changed),
+        cast[ptr Pthread_mutex](addr connection.lock), addr deadline)
+      if code != 0 and code != ETIMEDOUT: raiseOSError(OSErrorCode(code))
 
 proc isReady*(pending: PendingRequest): bool =
   ## Test the waiter's completion conditions under the connection lock.
@@ -915,16 +941,17 @@ proc handleLine(connection: Connection, line: string) =
   else:
     connection.sendError(newJNull(), InvalidRequest, "Invalid JSON-RPC message")
 
-proc blockSigpipe() =
-  ## Keep a closed peer pipe from terminating the hosting application.
-  var signals, previous: Sigset
-  discard sigemptyset(signals)
-  discard sigaddset(signals, SIGPIPE)
-  discard pthread_sigmask(SIG_BLOCK, signals, previous)
+when not defined(windows):
+  proc blockSigpipe() =
+    ## Keep a closed peer pipe from terminating the hosting application.
+    var signals, previous: Sigset
+    discard sigemptyset(signals)
+    discard sigaddset(signals, SIGPIPE)
+    discard pthread_sigmask(SIG_BLOCK, signals, previous)
 
 proc writerThread(connection: Connection) {.thread.} =
   ## Serialize outgoing messages and stop even when the peer stops reading.
-  blockSigpipe()
+  when not defined(windows): blockSigpipe()
   try:
     while true:
       acquire(connection.lock)
@@ -943,65 +970,111 @@ proc writerThread(connection: Connection) {.thread.} =
       if stopped: continue
       var position = 0
       while position < text.len and not connection.isStopped():
-        var fd = TPollfd(fd: connection.outputFd, events: POLLOUT)
-        let ready = posix.poll(addr fd, 1, IoPollMs)
+        when defined(windows):
+          var count: int32
+          if winlean.writeFile(connection.outputFd, unsafeAddr text[position],
+              int32(min(ReadBufferSize, text.len - position)), addr count, nil) == 0:
+            raiseOSError(osLastError())
+          position += count
+        else:
+          var fd = TPollfd(fd: connection.outputFd, events: POLLOUT)
+          let ready = posix.poll(addr fd, 1, IoPollMs)
+          if ready < 0:
+            if errno == EINTR: continue
+            raiseOSError(osLastError())
+          if ready == 0: continue
+          let count = posix.write(connection.outputFd, unsafeAddr text[position], text.len - position)
+          if count < 0:
+            if errno in [EAGAIN, EINTR]: continue
+            raiseOSError(osLastError())
+          position += count
+  except CatchableError as error:
+    if not connection.isStopped(): connection.fail(error.msg)
+
+proc frameInput(connection: Connection, pending: var string, buffer: string) =
+  ## Dispatch complete lines and retain the incomplete tail on the reader thread.
+  pending.add(buffer)
+  var start = 0
+  for position in 0 ..< pending.len:
+    if pending[position] == '\n':
+      if connection.maxMessageBytes > 0 and position - start > connection.maxMessageBytes:
+        raise newException(AcpProtocolError, "ACP message exceeds configured byte limit")
+      connection.handleLine(pending[start ..< position])
+      start = position + 1
+  if start > 0: pending = pending[start .. ^1]
+  if connection.maxMessageBytes > 0 and pending.len > connection.maxMessageBytes:
+    raise newException(AcpProtocolError, "ACP message exceeds configured byte limit")
+
+proc endInput(connection: Connection, pending: string) =
+  ## Distinguish a clean stream end from a truncated message.
+  connection.fail(if pending.len > 0: "EOF inside ACP message" else: "Peer closed stdout", pending.len > 0)
+
+when defined(windows):
+  proc readInput(handle: StdioHandle, buffer: var string): int =
+    ## Read a blocking pipe and normalize a closed peer to EOF.
+    var count: int32
+    if winlean.readFile(handle, addr buffer[0], int32(buffer.len), addr count, nil) == 0:
+      let error = osLastError()
+      case int32(error)
+      of ERROR_HANDLE_EOF, ErrorBrokenPipe, ErrorNoData, ErrorPipeNotConnected: return 0
+      else: raiseOSError(error)
+    count.int
+
+  proc logReaderThread(connection: Connection) {.thread.} =
+    ## Drain diagnostics separately so a quiet stdout cannot stall the child.
+    try:
+      while not connection.isStopped():
+        var buffer = newString(ReadBufferSize)
+        let count = readInput(connection.errorFd, buffer)
+        if count == 0: break
+        if connection.logHandler != nil:
+          buffer.setLen(count)
+          connection.queueEvent("$/stderr", buffer)
+    except CatchableError as error:
+      if not connection.isStopped(): connection.fail(error.msg)
+
+proc readerThread(connection: Connection) {.thread.} =
+  ## Incrementally frame stdout and drain diagnostic traffic on POSIX.
+  try:
+    var pending = ""
+    when defined(windows):
+      while not connection.isStopped():
+        var buffer = newString(ReadBufferSize)
+        let count = readInput(connection.inputFd, buffer)
+        if count == 0:
+          connection.endInput(pending)
+          return
+        buffer.setLen(count)
+        connection.frameInput(pending, buffer)
+    else:
+      var errorFd = connection.errorFd
+      while not connection.isStopped():
+        var descriptors = [TPollfd(fd: connection.inputFd, events: POLLIN),
+          TPollfd(fd: errorFd, events: POLLIN)]
+        let ready = posix.poll(addr descriptors[0], 2, IoPollMs)
         if ready < 0:
           if errno == EINTR: continue
           raiseOSError(osLastError())
         if ready == 0: continue
-        let count = posix.write(connection.outputFd, unsafeAddr text[position], text.len - position)
-        if count < 0:
-          if errno in [EAGAIN, EINTR]: continue
-          raiseOSError(osLastError())
-        position += count
+        for i in 0 .. 1:
+          if descriptors[i].revents == 0: continue
+          var buffer = newString(ReadBufferSize)
+          let count = posix.read(descriptors[i].fd, addr buffer[0], buffer.len)
+          if count < 0:
+            if errno in [EAGAIN, EINTR]: continue
+            raiseOSError(osLastError())
+          if count == 0:
+            if i == 0:
+              connection.endInput(pending)
+              return
+            errorFd = NoStdioHandle
+            continue
+          buffer.setLen(count)
+          if i == 0: connection.frameInput(pending, buffer)
+          elif connection.logHandler != nil: connection.queueEvent("$/stderr", buffer)
   except CatchableError as error:
-    connection.fail(error.msg)
-
-proc readerThread(connection: Connection) {.thread.} =
-  ## Incrementally frame stdout and independently drain stderr.
-  try:
-    var
-      pending = ""
-      errorFd = connection.errorFd
-    while not connection.isStopped():
-      var descriptors = [TPollfd(fd: connection.inputFd, events: POLLIN),
-        TPollfd(fd: errorFd, events: POLLIN)]
-      let ready = posix.poll(addr descriptors[0], 2, IoPollMs)
-      if ready < 0:
-        if errno == EINTR: continue
-        raiseOSError(osLastError())
-      if ready == 0: continue
-      for i in 0 .. 1:
-        if descriptors[i].revents == 0: continue
-        var buffer = newString(ReadBufferSize)
-        let count = posix.read(descriptors[i].fd, addr buffer[0], buffer.len)
-        if count < 0:
-          if errno in [EAGAIN, EINTR]: continue
-          raiseOSError(osLastError())
-        if count == 0:
-          if i == 0:
-            connection.fail(if pending.len > 0: "EOF inside ACP message" else: "Peer closed stdout",
-              pending.len > 0)
-            return
-          errorFd = -1
-          continue
-        buffer.setLen(count)
-        if i == 1:
-          if connection.logHandler != nil: connection.queueEvent("$/stderr", buffer)
-        else:
-          pending.add(buffer)
-          var start = 0
-          for position in 0 ..< pending.len:
-            if pending[position] == '\n':
-              if connection.maxMessageBytes > 0 and position - start > connection.maxMessageBytes:
-                raise newException(AcpProtocolError, "ACP message exceeds configured byte limit")
-              connection.handleLine(pending[start ..< position])
-              start = position + 1
-          if start > 0: pending = pending[start .. ^1]
-          if connection.maxMessageBytes > 0 and pending.len > connection.maxMessageBytes:
-            raise newException(AcpProtocolError, "ACP message exceeds configured byte limit")
-  except CatchableError as error:
-    connection.fail(error.msg, error of AcpProtocolError or error of AcpRpcError)
+    if not connection.isStopped():
+      connection.fail(error.msg, error of AcpProtocolError or error of AcpRpcError)
 
 proc notifierThread(connection: Connection) {.thread.} =
   ## Deliver ordered callbacks without running application code on the I/O thread.
@@ -1077,14 +1150,29 @@ proc managementThread(connection: Connection) {.thread.} =
   ## Keep lifecycle and configuration requests independent of occupied prompt workers.
   workerLoop(connection, true)
 
-proc newConnection*(inputFd, outputFd: cint, requestHandler: RequestHandler,
+proc joinWorker(thread: Thread[Connection], cancelIo = false) =
+  ## Join a worker and release the Win32 thread handle owned by the connection.
+  when defined(windows):
+    let nativeHandle = thread.handle()
+    if cancelIo:
+      # Retry if shutdown raced with the thread entering ReadFile or WriteFile.
+      while waitForSingleObject(nativeHandle, IoPollMs) == WAIT_TIMEOUT:
+        discard cancelSynchronousIo(nativeHandle)
+    joinThread(thread)
+    discard closeHandle(nativeHandle)
+  else:
+    joinThread(thread)
+
+proc newConnection*(inputFd, outputFd: StdioHandle, requestHandler: RequestHandler,
     notificationHandler: NotificationHandler, userData: pointer = nil,
-    errorFd: cint = -1, logHandler: LogHandler = nil,
+    errorFd: StdioHandle = NoStdioHandle, logHandler: LogHandler = nil,
     workerThreads = DefaultWorkerThreads, maxMessageBytes = 0, maxQueuedBytes = 0): Connection =
-  ## Start a Linux stdio connection over caller-owned file descriptors.
+  ## Start a stdio connection over caller-owned handles.
   if workerThreads < 1: raise newException(ValueError, "At least one request worker is required")
   if maxMessageBytes < 0 or maxQueuedBytes < 0:
     raise newException(ValueError, "Transport byte limits cannot be negative")
+  if not hasStdioHandle(inputFd) or not hasStdioHandle(outputFd):
+    raise newException(AcpTransportError, "Standard input and output are required")
   result = cast[Connection](allocShared0(sizeof(ConnectionObj)))
   initLock(result.lock)
   initCond(result.changed)
@@ -1098,18 +1186,21 @@ proc newConnection*(inputFd, outputFd: cint, requestHandler: RequestHandler,
   result.userData = userData
   result.maxMessageBytes = maxMessageBytes
   result.maxQueuedBytes = maxQueuedBytes
-  var
-    notifierStarted, writerStarted, managerStarted: bool
-    flagsChanged = 0
+  var notifierStarted, writerStarted, managerStarted: bool
+  when defined(windows):
+    var logReaderStarted = false
+  else:
+    var flagsChanged = 0
   try:
-    for index, fd in [inputFd, outputFd, errorFd]:
-      result.originalFlags[index] = -1
-      if fd >= 0:
-        let flags = fcntl(fd, F_GETFL)
-        if flags < 0: raiseOSError(osLastError())
-        result.originalFlags[index] = flags
-        if fcntl(fd, F_SETFL, flags or O_NONBLOCK) < 0: raiseOSError(osLastError())
-      inc flagsChanged
+    when not defined(windows):
+      for index, fd in [inputFd, outputFd, errorFd]:
+        result.originalFlags[index] = -1
+        if hasStdioHandle(fd):
+          let flags = fcntl(fd, F_GETFL)
+          if flags < 0: raiseOSError(osLastError())
+          result.originalFlags[index] = flags
+          if fcntl(fd, F_SETFL, flags or O_NONBLOCK) < 0: raiseOSError(osLastError())
+        inc flagsChanged
     result.workers = cast[ptr UncheckedArray[Thread[Connection]]](
       allocShared0(workerThreads * sizeof(Thread[Connection])))
     for i in 0 ..< workerThreads:
@@ -1121,17 +1212,25 @@ proc newConnection*(inputFd, outputFd: cint, requestHandler: RequestHandler,
     notifierStarted = true
     createThread(result.writer, writerThread, result)
     writerStarted = true
+    when defined(windows):
+      if hasStdioHandle(errorFd):
+        createThread(result.logReader, logReaderThread, result)
+        logReaderStarted = true
     createThread(result.reader, readerThread, result)
   except CatchableError:
     withLock result.lock:
       result.closing = true
       broadcast(result.changed)
-    if writerStarted: joinThread(result.writer)
-    if notifierStarted: joinThread(result.notifier)
-    if managerStarted: joinThread(result.manager)
-    for i in 0 ..< result.workerCount: joinThread(result.workers[i])
-    for index, fd in [inputFd, outputFd, errorFd]:
-      if index < flagsChanged and fd >= 0: discard fcntl(fd, F_SETFL, result.originalFlags[index])
+    if writerStarted: joinWorker(result.writer, cancelIo = true)
+    when defined(windows):
+      if logReaderStarted: joinWorker(result.logReader, cancelIo = true)
+    if notifierStarted: joinWorker(result.notifier)
+    if managerStarted: joinWorker(result.manager)
+    for i in 0 ..< result.workerCount: joinWorker(result.workers[i])
+    when not defined(windows):
+      for index, fd in [inputFd, outputFd, errorFd]:
+        if index < flagsChanged and hasStdioHandle(fd):
+          discard fcntl(fd, F_SETFL, result.originalFlags[index])
     result.release()
     raise
 
@@ -1152,11 +1251,13 @@ proc close*(connection: Connection) =
       task.cancelled = true
       task = task.activeNext
     broadcast(connection.changed)
-  joinThread(connection.reader)
-  joinThread(connection.writer)
-  joinThread(connection.notifier)
-  joinThread(connection.manager)
-  for i in 0 ..< connection.workerCount: joinThread(connection.workers[i])
+  joinWorker(connection.reader, cancelIo = true)
+  joinWorker(connection.writer, cancelIo = true)
+  when defined(windows):
+    if hasStdioHandle(connection.errorFd): joinWorker(connection.logReader, cancelIo = true)
+  joinWorker(connection.notifier)
+  joinWorker(connection.manager)
+  for i in 0 ..< connection.workerCount: joinWorker(connection.workers[i])
   withLock connection.lock:
     var link = addr connection.pending
     while link[] != nil:
@@ -1167,6 +1268,7 @@ proc close*(connection: Connection) =
         dec connection.references
       else:
         link = addr pending.next
-  for index, fd in [connection.inputFd, connection.outputFd, connection.errorFd]:
-    if fd >= 0: discard fcntl(fd, F_SETFL, connection.originalFlags[index])
+  when not defined(windows):
+    for index, fd in [connection.inputFd, connection.outputFd, connection.errorFd]:
+      if hasStdioHandle(fd): discard fcntl(fd, F_SETFL, connection.originalFlags[index])
   connection.release()

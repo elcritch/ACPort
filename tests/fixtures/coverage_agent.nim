@@ -1,7 +1,10 @@
 import
-  std/[json, locks, options, os, posix],
+  std/[json, locks, options, os],
   acport,
   acport/connection
+
+when defined(posix):
+  import std/posix
 
 type State = object
   lock: Lock
@@ -102,11 +105,26 @@ proc extension(context: RequestContext, name: string, params: JsonNode, data: po
 
 proc main() =
   ## Serve coverage tests or run a harmless interactive authentication subprocess.
+  if paramCount() == 2 and paramStr(1) == "--terminal-fixture":
+    case paramStr(2)
+    of "relay":
+      stdout.write("relay")
+      quit(0)
+    of "unicode":
+      stdout.write(getEnv("ACPORT_UNICODE"))
+      quit(7)
+    of "wait":
+      stdout.write("ready")
+      stdout.flushFile()
+      sleep(30_000)
+      quit(0)
+    else: quit(1)
   if paramCount() > 0 and paramStr(paramCount()) == "--terminal-auth":
-    doAssert isatty(0) == 1 and isatty(1) == 1 and isatty(2) == 1
+    when defined(posix):
+      doAssert isatty(0) == 1 and isatty(1) == 1 and isatty(2) == 1
     doAssert getEnv("ACPORT_AUTH_OVERRIDE") == "terminal"
     doAssert getEnv("ACPORT_AUTH_BASE") == "retained"
-    doAssert getCurrentDir().normalizedPath() == getEnv("ACPORT_AUTH_CWD").normalizedPath()
+    doAssert sameFile(getCurrentDir(), getEnv("ACPORT_AUTH_CWD"))
     quit(0)
   let failFile = getEnv("ACPORT_INIT_FAIL_FILE")
   if failFile.len > 0 and fileExists(failFile): quit(1)
