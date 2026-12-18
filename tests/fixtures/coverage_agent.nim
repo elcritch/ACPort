@@ -88,6 +88,8 @@ proc extension(context: RequestContext, name: string, params: JsonNode, data: po
   let state = cast[ptr State](data)
   case name
   of "_caps": result = context.connection.settings()
+  of "_authEnvironment":
+    result = %*{"base": getEnv("ACPORT_AUTH_BASE"), "override": getEnv("ACPORT_AUTH_OVERRIDE")}
   of "_setup":
     withLock state.lock: result = parseJson(localText(state.lastRequest))
   of "_host":
@@ -151,10 +153,13 @@ proc main() =
       systemPromptOverride: paramCount() == 0 or paramStr(1) != "append-only",
       promptCapabilities: PromptCapabilities(image: true, audio: true, embeddedContext: true),
       mcpCapabilities: McpCapabilities(http: true, sse: true))
+  const authOverride = when defined(windows): "Acport_Auth_Override" else: "ACPORT_AUTH_OVERRIDE"
+  let authEnvironment = newJObject()
+  authEnvironment[authOverride] = %"terminal"
   let agent = newAcpAgent("coverage", "1", handlers, @[
     %*{"id": "agent", "name": "Fixture"},
     %*{"id": "terminal", "name": "Fixture terminal", "type": "terminal", "args": ["--terminal-auth"],
-      "env": {"ACPORT_AUTH_OVERRIDE": "terminal"}, "_meta": {"auth": true}}], options = options)
+      "env": authEnvironment, "_meta": {"auth": true}}], options = options)
   defer: agent.close()
   agent.runStdioAgent(workerThreads = 4)
 

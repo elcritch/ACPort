@@ -1,5 +1,6 @@
 import
-  std/[monotimes, os, posix, strtabs, times]
+  std/[monotimes, os, posix, strtabs, times],
+  ./process_environment
 
 type
   ChildProcess* = object
@@ -66,10 +67,7 @@ proc spawnAgent*(command: string, args: seq[string], workingDir: string,
     # macOS pipe creation and setting close-on-exec take separate syscalls.
     flags = flags or cshort(POSIX_SPAWN_CLOEXEC_DEFAULT)
   check posix_spawnattr_setflags(attributes, flags)
-  var environment = newStringTable(modeCaseSensitive)
-  for key, value in envPairs(): environment[key] = value
-  if overrides != nil:
-    for key, value in overrides: environment[key] = value
+  let environment = processEnvironment(overrides)
   var values: seq[string]
   for key, value in environment: values.add(key & "=" & value)
   let

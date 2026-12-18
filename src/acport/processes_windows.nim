@@ -1,6 +1,6 @@
 import
   std/[algorithm, os, strtabs, strutils, winlean],
-  ./stdio_handles
+  ./[process_environment, stdio_handles]
 
 type
   ChildProcess* = object
@@ -57,16 +57,7 @@ proc makePipe(inheritedEnd: range[0..1]): array[2, Handle] =
 proc environmentBlock(overrides: StringTableRef): WideCStringObj =
   ## Merge case-insensitive overrides into the inherited UTF-16 environment.
   if overrides == nil or overrides.len == 0: return
-  let environment = newStringTable(modeCaseInsensitive)
-  for key, value in envPairs():
-    if key.len > 0:
-      environment[key] = value
-    else:
-      # envPairs splits the leading '=' of Windows drive entries such as '=C:'.
-      let separator = value.find('=')
-      if separator > 0:
-        environment["=" & value[0 ..< separator]] = value[separator + 1 .. ^1]
-  for key, value in overrides: environment[key] = value
+  let environment = processEnvironment(overrides)
   var names: seq[string]
   for key in environment.keys(): names.add(key)
   names.sort(cmpIgnoreCase)

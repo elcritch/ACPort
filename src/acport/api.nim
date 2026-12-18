@@ -1,6 +1,7 @@
 import
   std/[json, options, os, strtabs],
-  ./[auth_protocol, connection, elicitation_protocol, events_protocol, host_protocol, processes, protocol, session_protocol, stdio_handles]
+  ./[auth_protocol, connection, elicitation_protocol, events_protocol, host_protocol, process_environment,
+    processes, protocol, session_protocol, stdio_handles]
 
 export RequestContext, LogHandler, getRequestId, isCancelled
 
@@ -447,9 +448,7 @@ proc connect*(client: AcpClient, command: string, args: seq[string] = @[],
   if workerThreads < 1: raise newException(ValueError, "At least one request worker is required")
   var launch = %*{"command": command, "args": args, "workingDir": workingDir,
     "workerThreads": workerThreads, "environment": {}}
-  for key, value in envPairs(): launch["environment"][key] = %value
-  if environment != nil:
-    for key, value in environment: launch["environment"][key] = %value
+  for key, value in processEnvironment(environment): launch["environment"][key] = %value
   client.process = spawnAgent(command, args, workingDir, environment)
   try:
     client.connection = newConnection(client.process.outputFd,
@@ -533,7 +532,7 @@ proc authenticateTerminal*(client: AcpClient, methodId: string, timeoutMs = 0): 
     launch = parseJson(localText(client.launch))
     initialization = parseJson(localText(client.initialization))
   var invocation = TerminalAuthInvocation(methodInfo: selected, command: launch.requiredString("command"),
-    workingDir: launch.requiredString("workingDir"), environment: newStringTable(modeCaseSensitive))
+    workingDir: launch.requiredString("workingDir"), environment: newProcessEnvironment())
   for arg in launch["args"]: invocation.args.add(arg.getStr())
   invocation.args.add(selected.args)
   for key, value in launch["environment"]: invocation.environment[key] = value.getStr()
@@ -545,7 +544,7 @@ proc authenticateTerminal*(client: AcpClient, methodId: string, timeoutMs = 0): 
   client.disconnect()
   try:
     var args: seq[string]
-    var environment = newStringTable(modeCaseSensitive)
+    let environment = newProcessEnvironment()
     for arg in launch["args"]: args.add(arg.getStr())
     for key, value in launch["environment"]: environment[key] = value.getStr()
     client.connect(launch.requiredString("command"), args, launch.requiredString("workingDir"),

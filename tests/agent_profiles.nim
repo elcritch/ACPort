@@ -21,14 +21,26 @@ proc parseTestAgent*(name: string): TestAgent =
   of "claude": claude
   else: raise newException(ValueError, "Unknown integration agent: " & name)
 
+proc setNpmAdapter(command: var AgentCommand, adapter, override: string) =
+  ## Resolve an explicit executable or the pinned adapter installed by npm.
+  let executable = getEnv(override)
+  if executable.len > 0:
+    command.command = absolutePath(executable)
+  else:
+    const packages = "build/integration-tools/node_modules"
+    when defined(windows):
+      command.command = findExe("node.exe")
+      command.args = @[absolutePath(packages / "@agentclientprotocol" / adapter / "dist/index.js")]
+    else:
+      command.command = absolutePath(packages / ".bin" / adapter)
+
 proc agentCommand*(agent: TestAgent): AgentCommand =
   ## Launch real ACP peers with test-local settings and existing credentials.
   result.environment = newStringTable("NO_BROWSER", "1", modeCaseSensitive)
   case agent
   of codex:
-    result.command = absolutePath(getEnv("ACPORT_CODEX_ACP",
-      "build/integration-tools/node_modules/.bin/codex-acp"))
-    result.environment["CODEX_PATH"] = findExe("codex")
+    result.setNpmAdapter("codex-acp", "ACPORT_CODEX_ACP")
+    when not defined(windows): result.environment["CODEX_PATH"] = findExe("codex")
     result.environment["INITIAL_AGENT_MODE"] = "read-only"
     var config = %*{"approval_policy":"on-request", "sandbox_mode":"read-only", "mcp_servers":{}}
     let model = getEnv("ACPORT_TEST_MODEL")
@@ -41,8 +53,7 @@ proc agentCommand*(agent: TestAgent): AgentCommand =
     if model.len > 0: result.args.add(@["--model", model])
     result.args.add("stdio")
   of claude:
-    result.command = absolutePath(getEnv("ACPORT_CLAUDE_ACP",
-      "build/integration-tools/node_modules/.bin/claude-agent-acp"))
+    result.setNpmAdapter("claude-agent-acp", "ACPORT_CLAUDE_ACP")
     result.environment["CLAUDE_AGENT_ACP_PROTOCOL"] = "v1"
     result.environment["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"] = "false"
 

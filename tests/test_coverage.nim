@@ -1,5 +1,5 @@
 import
-  std/[json, locks, options, os, osproc, streams, strtabs, tempfiles, unittest],
+  std/[json, locks, options, os, osproc, streams, strtabs, strutils, tempfiles, unittest],
   acport,
   acport/connection,
   ./[fixture_paths, host_backend]
@@ -86,6 +86,11 @@ proc terminalAuth(invocation: TerminalAuthInvocation, data: pointer): TerminalEx
     let node = %*{"command": invocation.command, "args": invocation.args, "cwd": invocation.workingDir,
       "base": invocation.environment["ACPORT_AUTH_BASE"], "override": invocation.environment["ACPORT_AUTH_OVERRIDE"],
       "meta": invocation.methodInfo.meta}
+    when defined(windows):
+      var baseEntries = 0
+      for key in invocation.environment.keys():
+        if cmpIgnoreCase(key, "ACPORT_AUTH_BASE") == 0: inc baseEntries
+      node["baseEntries"] = %baseEntries
     freeText(state.invocation)
     state.invocation = sharedText($node)
     if state.authCancel: raise newException(AcpCancelledError, "Fixture auth cancelled")
@@ -451,6 +456,15 @@ suite "terminal authentication":
     check parseJson(localText(state.invocation))["args"] == %*["minimal", "--terminal-auth"]
 
   test "successful terminal login restores initialization and invalidates old session handles":
+    when defined(windows):
+      const inheritedKey = "Acport_Auth_Base"
+      let
+        hadInherited = existsEnv(inheritedKey)
+        inheritedValue = getEnv(inheritedKey)
+      putEnv(inheritedKey, "inherited")
+      defer:
+        if hadInherited: putEnv(inheritedKey, inheritedValue)
+        else: delEnv(inheritedKey)
     let state = newCapture()
     defer: state.close()
     let client = state.connect()
@@ -467,7 +481,10 @@ suite "terminal authentication":
     check invocation["args"] == %*["--terminal-auth"]
     check invocation["base"].getStr() == "retained"
     check invocation["override"].getStr() == "terminal"
+    when defined(windows): check invocation["baseEntries"].getInt() == 1
     check invocation["meta"] == %*{"auth": true}
+    check client.requestExtension("_authEnvironment", newJObject(), 5000) ==
+      %*{"base": "retained", "override": "base"}
     let caps = client.requestExtension("_caps", newJObject(), 5000)
     check caps["clientCapabilities"]["_meta"] == %*{"saved": true}
     check caps["clientCapabilities"]["session"]["compaction"].kind == JObject
