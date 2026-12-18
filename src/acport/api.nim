@@ -121,6 +121,11 @@ type
 proc `=copy`*(destination: var PromptHandle, source: PromptHandle)
   {.error: "PromptHandle is single-owner; move it and consume it once with waitForPrompt".}
 
+proc `=destroy`(handle: PromptHandle) =
+  ## Settle an uncollected handle without cancelling other prompts in the session.
+  if handle.pending != nil:
+    abandonRequest(handle.pending)
+
 proc requireConnection(client: AcpClient): Connection =
   ## Reject calls before connecting or before initialization.
   if client.connection == nil: raise newException(AcpTransportError, "Client is not connected")
@@ -759,6 +764,11 @@ proc waitForPrompt*(handle: var PromptHandle, timeoutMs = 0): PromptResponse =
   let pending = handle.pending
   handle.pending = nil
   result = parsePromptResponse(waitResponse(pending, timeoutMs))
+
+proc tryFinishPrompt*(handle: var PromptHandle): Option[PromptResponse] =
+  ## Collect a completed prompt and its earlier updates, or leave it pending.
+  if handle.isReady():
+    result = some(handle.waitForPrompt())
 
 proc prompt*(session: AcpSession, content: seq[ContentBlock], timeoutMs = 0,
     meta: JsonNode = nil): PromptResponse =
