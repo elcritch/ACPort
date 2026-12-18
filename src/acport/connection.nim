@@ -564,6 +564,22 @@ proc destroyPending(pending: PendingRequest) =
   freeText(pending.response)
   deallocShared(pending)
 
+proc abandonRequest*(pending: PendingRequest) =
+  ## Release the waiter's ownership while leaving the peer request running.
+  let connection = pending.connection
+  var deferred = false
+  withLock connection.lock:
+    if pending.response == nil and not connection.closing and not connection.failed:
+      pending.abandoned = true
+      deferred = true
+    else:
+      var link = addr connection.pending
+      while link[] != pending: link = addr link[].next
+      link[] = pending.next
+  if not deferred:
+    destroyPending(pending)
+    connection.release()
+
 proc startRequest*(connection: Connection, methodName: string,
     params: JsonNode): PendingRequest =
   ## Start a request whose response may be collected on another application thread.

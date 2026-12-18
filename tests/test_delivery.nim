@@ -115,6 +115,7 @@ else:
       var first = session.startPrompt(@[textBlock("hold")])
       sleep(30)
       check session.isPromptActive()
+      check first.tryFinishPrompt().isNone
       # Ordinary startPrompt still refuses duplicate active turns.
       expect AcpRpcError:
         discard session.startPrompt(@[textBlock("dup")])
@@ -131,4 +132,17 @@ else:
       var third = session.startSteerPrompt(@[textBlock("finish")])
       check second.waitForPrompt(5000).stopReason == endTurn
       check third.waitForPrompt(5000).stopReason == endTurn
+      check not session.isPromptActive()
+    test "dropping a prompt handle leaves the session running until cancelled":
+      let peer = steerClient()
+      defer: peer.close()
+      let session = peer.newSession(getCurrentDir(), timeoutMs = 5000)
+      block:
+        var prompt = session.startPrompt(@[textBlock("hold")])
+        check prompt.tryFinishPrompt().isNone
+      check session.isPromptActive()
+      session.cancel()
+      let deadline = getMonoTime() + initDuration(seconds = 5)
+      while session.isPromptActive() and getMonoTime() < deadline:
+        sleep(5)
       check not session.isPromptActive()
