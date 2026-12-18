@@ -1,5 +1,5 @@
 import
-  std/[atomics, locks, os, strutils, unittest],
+  std/[atomics, locks, monotimes, options, os, strutils, times, unittest],
   acport
 
 type Capture = object
