@@ -16,6 +16,11 @@ own Nim agent for ACP-compatible clients. A sibling of
 The library supports **ACP v1 over Linux stdio**, using synchronous APIs and
 threads. Its only package dependency is [jsony](https://github.com/treeform/jsony).
 
+Use `client.startExtension(methodName, params)` for a custom request while
+a prompt is running. Poll the returned handle with `tryFinishExtension()`
+or collect it with `waitForExtension(timeoutMs)`. A reply or error consumes
+the handle. Dropping it releases the waiter and leaves the peer running.
+
 ## Try it
 
 Requires Linux, Nim 2.0+, Nimby 0.2.3+ and Make. To connect to an existing agent,

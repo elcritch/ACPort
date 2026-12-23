@@ -139,6 +139,28 @@ suite "feature payloads":
     discard parseElicitationResponse(%*{"action":"accept", "content":{"items":["x"], "b":true, "n":1.5}})
 
 suite "extensions and live event state":
+  test "extension handles poll independently, consume once and release abandoned requests":
+    let state = newCapture()
+    defer: freeCapture(state)
+    let client = connect(state)
+    defer: client.close()
+    expect ValueError: discard client.startExtension("session/prompt", newJObject())
+    var request = client.startExtension("_echo", %*{"answer": 42})
+    var response: Option[JsonNode]
+    for attempt in 0 ..< 1000:
+      response = request.tryFinishExtension()
+      if response.isSome: break
+      sleep(5)
+    require response.isSome
+    check response.get()["answer"].getInt() == 42
+    expect ValueError: discard request.tryFinishExtension()
+    var missing = client.startExtension("_missing", newJObject())
+    expect AcpRpcError: discard missing.waitForExtension(5000)
+    expect ValueError: discard missing.waitForExtension()
+    block:
+      var waiting = client.startExtension("_wait", newJObject())
+      check waiting.tryFinishExtension().isNone
+
   test "both directions preserve payloads, metadata, errors and notification hygiene":
     let state = newCapture()
     defer: freeCapture(state)

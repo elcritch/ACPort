@@ -114,6 +114,9 @@ type
     state*: SessionResponse
     generation: uint64
 
+  ExtensionHandle* = object
+    pending: PendingRequest
+
   PromptHandle* = object
     pending: PendingRequest
 
@@ -196,13 +199,39 @@ proc requireExtension(methodName: string) =
   if methodName.len < 2 or methodName[0] != '_':
     raise newException(ValueError, "Extension method names must start with '_' and include a name")
 
-proc requestExtension*(client: AcpClient, methodName: string, params: JsonNode,
-    timeoutMs = 0): JsonNode =
-  ## Make a custom request without interpreting its opaque application payload.
+proc `=copy`*(destination: var ExtensionHandle, source: ExtensionHandle)
+  {.error: "ExtensionHandle is single-owner; move it and collect the response once".}
+
+proc `=destroy`(handle: ExtensionHandle) =
+  ## Drop the waiter without cancelling work at the peer.
+  if handle.pending != nil:
+    abandonRequest(handle.pending)
+
+proc startExtension*(client: AcpClient, methodName: string, params: JsonNode): ExtensionHandle =
+  ## Send an opaque extension request without waiting for the reply.
   requireExtension(methodName)
   let connection = client.requireConnection()
   defer: connection.release()
-  connection.request(methodName, params, timeoutMs)
+  result.pending = connection.startRequest(methodName, params)
+
+proc waitForExtension*(handle: var ExtensionHandle, timeoutMs = 0): JsonNode =
+  ## Consume the response or terminal error, including any timeout.
+  if handle.pending == nil: raise newException(ValueError, "Extension handle was already consumed")
+  let pending = handle.pending
+  handle.pending = nil
+  result = waitResponse(pending, timeoutMs)
+
+proc tryFinishExtension*(handle: var ExtensionHandle): Option[JsonNode] =
+  ## Collect a ready response or error without blocking the caller.
+  if handle.pending == nil: raise newException(ValueError, "Extension handle was already consumed")
+  if handle.pending.isReady():
+    result = some(handle.waitForExtension())
+
+proc requestExtension*(client: AcpClient, methodName: string, params: JsonNode,
+    timeoutMs = 0): JsonNode =
+  ## Make a custom request without interpreting its opaque application payload.
+  var handle = client.startExtension(methodName, params)
+  result = handle.waitForExtension(timeoutMs)
 
 proc notifyExtension*(client: AcpClient, methodName: string, params: JsonNode) =
   ## Send a custom notification without expecting a response.
