@@ -17,6 +17,11 @@ The library supports **ACP v1 over stdio on Linux, macOS, and Windows**, using
 synchronous APIs and threads. Its only package dependency is
 [jsony](https://github.com/treeform/jsony).
 
+Use `client.startExtension(methodName, params)` for a custom request while
+a prompt is running. Poll the returned handle with `tryFinishExtension()`
+or collect it with `waitForExtension(timeoutMs)`. A reply or error consumes
+the handle. Dropping it releases the waiter and leaves the peer running.
+
 ## Try it
 
 Requires Linux, macOS 10.15 or later, or Windows, plus Nim 2.0+,
